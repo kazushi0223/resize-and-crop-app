@@ -1,0 +1,1 @@
+# resize-and-crop-app
