@@ -3,11 +3,12 @@
 #
 # 概要 : 画像の縦横比維持リサイズと中央基準カットを行う GUI アプリ。
 #
-#        ドラッグ＆ドロップまたはファイル選択で PNG/JPG/JPEG 画像を指定し、
-#        横幅指定または倍率（%）指定によるリサイズと、中央基準のカットを実行して
-#        指定フォルダへ保存する（同名ファイルが存在する場合は連番を付与して上書き防止）。
+#        ドラッグ＆ドロップ、ファイル選択、または Ctrl+V 貼り付けで PNG/JPG/JPEG 画像
+#        （およびクリップボード上の画像データ）を指定し、横幅指定または倍率（%）指定による
+#        リサイズと、中央基準のカットを実行して指定フォルダへ保存する
+#        （同名ファイルが存在する場合は連番を付与して上書き防止）。
 #
-#        対象画像：ドラッグ＆ドロップまたはファイル選択ダイアログで指定（PNG/JPG/JPEG）
+#        対象画像：ドラッグ＆ドロップ / ファイル選択ダイアログ / Ctrl+V 貼り付け
 #        リサイズ：リサイズしない / 横幅指定（px・縦横比維持） / 倍率指定（%）
 #        カット方法：カットしない / 上下均等（高さ指定） / 左右均等（横幅指定） /
 #                    上下左右均等（横幅・高さ指定）
@@ -21,22 +22,22 @@
 #
 # 処理の流れ :
 #   1. config.json から前回保存した出力フォルダを読み込み（初回は空欄）、GUI を起動
-#   2. ドラッグ＆ドロップまたは「画像ファイルを選ぶ」で対象画像と元サイズ（幅×高さ）を表示
+#   2. ドラッグ＆ドロップ、「画像ファイルを選ぶ」、または Ctrl+V で対象画像と元サイズを表示
 #   3. リサイズ方法（なし / 横幅 px / 倍率 %）とカット方法（なし / 上下 / 左右 / 上下左右）を指定
 #   4. 「処理を実行して保存」を押下し、出力フォルダを作成（存在しなければ）してパスを保存
 #   5. リサイズ・カットを順に適用し、resized.png（重複時は (1), (2)...）として保存
 #   6. 完了ダイアログを表示し、「はい」選択時に出力フォルダを開く
 #
-# 備考 : ドラッグ＆ドロップは tkinterdnd2 利用時に対応 / リサイズは Image.LANCZOS を使用 /
-#        カットは中央基準で算出 / 出力フォルダは config.json に自動保存され次回以降入力不要
+# 備考 : ドラッグ＆ドロップは tkinterdnd2 利用時に対応 / クリップボードは Pillow ImageGrab を使用 /
+#        リサイズは Image.LANCZOS を使用 / カットは中央基準で算出 /
+#        出力フォルダは config.json に自動保存され次回以降入力不要
 #
 # ===========================================================================================
 
 import json
 import os
-import subprocess
 import sys
-from PIL import Image
+from PIL import Image, ImageGrab
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -107,7 +108,7 @@ class ImageResizerCropperApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("画像リサイズ・カットツール")
-        self.root.geometry("560x610")
+        self.root.geometry("540x610")
 
         base_dir = get_app_base_dir()
         self.config_path = os.path.join(base_dir, "config.json")
@@ -116,6 +117,7 @@ class ImageResizerCropperApp:
 
         self.output_dir_var = tk.StringVar(value=saved_output_dir)
         self.selected_image_path: str | None = None
+        self.source_image: Image.Image | None = None
         self.img_size: tuple[int, int] | None = None
 
         self.resize_mode_var = tk.StringVar(value="0")  # 0:なし, 1:横幅指定, 2:倍率(%)指定
@@ -128,6 +130,8 @@ class ImageResizerCropperApp:
         self.cut_height_var = tk.StringVar()
 
         self._build_ui()
+        self.root.bind_all("<Control-v>", self._on_ctrl_v)
+        self.root.bind_all("<Control-V>", self._on_ctrl_v)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _save_current_config(self):
@@ -142,29 +146,44 @@ class ImageResizerCropperApp:
     def _build_ui(self):
         pad = {"padx": 10, "pady": 6}
 
-        # 1. 画像選択
         select_frame = ttk.LabelFrame(self.root, text="画像選択")
-        select_frame.pack(fill="x", **pad)
+        select_frame.pack(fill="x", padx=10, pady=(28, 6))
 
         drop_text = (
-            "ここに画像をドラッグ＆ドロップ"
+            "画像をドラッグ＆ドロップ（または Ctrl + V で貼り付け）"
             if HAS_DND
-            else "※ tkinterdnd2 未導入のためD&D無効"
+            else "※ tkinterdnd2 未導入のためD&D無効（Ctrl + V 貼り付けは利用可能）"
         )
-        self.drop_label = tk.Label(
+        self.drop_canvas = tk.Canvas(
             select_frame,
-            text=drop_text,
-            relief="groove",
-            bd=2,
+            height=48,
             bg="#f7f9fc",
-            fg="#333333",
-            height=2,
+            highlightthickness=0,
         )
-        self.drop_label.pack(fill="x", padx=8, pady=(6, 4))
+        self.drop_canvas.pack(fill="x", padx=8, pady=(6, 4))
+
+        border_id = self.drop_canvas.create_rectangle(
+            2, 2, 10, 10,
+            outline="#8899aa",
+            width=2,
+            dash=(6, 4),
+        )
+        text_id = self.drop_canvas.create_text(
+            10, 10,
+            text=drop_text,
+            fill="#333333",
+        )
+
+        def _sync_drop_canvas(event):
+            w, h = event.width, event.height
+            self.drop_canvas.coords(border_id, 2, 2, max(4, w - 2), max(4, h - 2))
+            self.drop_canvas.coords(text_id, w // 2, h // 2)
+
+        self.drop_canvas.bind("<Configure>", _sync_drop_canvas)
 
         if HAS_DND:
-            self.drop_label.drop_target_register(DND_FILES)
-            self.drop_label.dnd_bind("<<Drop>>", self._on_drop)
+            self.drop_canvas.drop_target_register(DND_FILES)
+            self.drop_canvas.dnd_bind("<<Drop>>", self._on_drop)
 
         ttk.Button(select_frame, text="画像ファイルを選ぶ", command=self._choose_image_file).pack(
             fill="x", padx=8, pady=3
@@ -282,8 +301,13 @@ class ImageResizerCropperApp:
             side="left", padx=(0, 8), pady=6
         )
 
-        # 5. 実行ボタン
-        ttk.Button(self.root, text="処理を実行して保存", command=self._run_process).pack(pady=12, ipadx=16, ipady=6)
+        # 5. 実行ボタン（余白領域の高さの中央に配置）
+        action_frame = ttk.Frame(self.root)
+        action_frame.pack(fill="both", expand=True, padx=10, pady=(4, 16))
+
+        ttk.Button(action_frame, text="処理を実行して保存", command=self._run_process).pack(
+            expand=True, ipadx=16, ipady=6
+        )
 
     def _update_resize_inputs(self):
         mode = self.resize_mode_var.get()
@@ -324,40 +348,73 @@ class ImageResizerCropperApp:
             return
         self._set_target_image(path)
 
+    def _on_ctrl_v(self, event):
+        if isinstance(event.widget, (tk.Entry, ttk.Entry)):
+            return
+        self._paste_from_clipboard()
+        return "break"
+
+    def _paste_from_clipboard(self):
+        try:
+            clip = ImageGrab.grabclipboard()
+        except Exception as e:
+            messagebox.showerror("貼り付けエラー", f"クリップボードを読み込めませんでした:\n{e}")
+            return
+
+        if clip is None:
+            messagebox.showinfo("クリップボードに画像なし", "クリップボードに画像または画像ファイルがありません。")
+            return
+
+        if isinstance(clip, Image.Image):
+            img_copy = clip.copy()
+            w, h = img_copy.size
+            self.selected_image_path = None
+            self.source_image = img_copy
+            self.img_size = (w, h)
+            self.info_var.set(f"対象画像: クリップボード画像  （サイズ: {w} × {h}）")
+            return
+
+        if isinstance(clip, list):
+            for p in clip:
+                if isinstance(p, str) and p.lower().endswith(SUPPORTED_EXTS) and os.path.exists(p):
+                    self._set_target_image(p)
+                    return
+
+        messagebox.showwarning("非対応データ", "PNG / JPG / JPEG 画像をコピーしてから貼り付けてください。")
+
     def _set_target_image(self, path: str):
         try:
             with Image.open(path) as img:
-                w, h = img.size
+                img_copy = img.copy()
+            w, h = img_copy.size
             self.selected_image_path = path
+            self.source_image = img_copy
             self.img_size = (w, h)
             self.info_var.set(f"対象画像: {os.path.basename(path)}  （サイズ: {w} × {h}）")
         except Exception as e:
             messagebox.showerror("読み込みエラー", f"画像を読み込めませんでした:\n{e}")
 
     def _run_process(self):
-        if not self.selected_image_path or not os.path.exists(self.selected_image_path):
-            messagebox.showwarning("画像未選択", "処理対象の画像を選択またはドロップしてください。")
+        if self.source_image is None:
+            messagebox.showwarning("画像未選択", "処理対象の画像を選択、ドロップ、または貼り付けしてください。")
             return
 
-        # out_dir = self.output_dir_var.get().strip()
-        # if not out_dir:
-        #     messagebox.showwarning("出力フォルダ未指定", "出力フォルダを指定してください。")
-        #     return
+        if self.selected_image_path and not os.path.exists(self.selected_image_path):
+            messagebox.showwarning("ファイルが見つかりません", "選択された画像ファイルが存在しません。")
+            return
 
-        # os.makedirs(out_dir, exist_ok=True)
-        # self._save_current_config()
-
-        out_dir = os.path.abspath(os.path.normpath(self.output_dir_var.get().strip()))
-        if not out_dir or not self.output_dir_var.get().strip():
+        raw_out_dir = self.output_dir_var.get().strip()
+        if not raw_out_dir:
             messagebox.showwarning("出力フォルダ未指定", "出力フォルダを指定してください。")
             return
 
+        out_dir = os.path.abspath(os.path.normpath(raw_out_dir))
         os.makedirs(out_dir, exist_ok=True)
         self.output_dir_var.set(out_dir)
         self._save_current_config()
 
         try:
-            img = Image.open(self.selected_image_path)
+            img = self.source_image.copy()
             width, height = img.size
 
             # リサイズ
@@ -410,17 +467,15 @@ class ImageResizerCropperApp:
             output_path = get_unique_output_path(out_dir, "resized.png")
             img.save(output_path)
             saved_name = os.path.basename(output_path)
-
-            # open_folder = messagebox.askyesno(
-            #     "完了",
-            #     f"「{os.path.basename(self.selected_image_path)}」を\n「{saved_name}」として保存しました。\n\n出力フォルダを開きますか？",
-            # )
-            # if open_folder and sys.platform.startswith("win"):
-            #     subprocess.Popen(["explorer", out_dir])
+            source_label = (
+                os.path.basename(self.selected_image_path)
+                if self.selected_image_path
+                else "クリップボード画像"
+            )
 
             open_folder = messagebox.askyesno(
                 "完了",
-                f"「{os.path.basename(self.selected_image_path)}」を\n「{saved_name}」として保存しました。\n\n出力フォルダを開きますか？\n({out_dir})",
+                f"「{source_label}」を\n「{saved_name}」として保存しました。\n\n出力フォルダを開きますか？\n({out_dir})",
             )
             if open_folder and sys.platform.startswith("win"):
                 os.startfile(out_dir)
